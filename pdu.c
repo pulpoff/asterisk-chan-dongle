@@ -6,10 +6,11 @@
 #endif /* HAVE_CONFIG_H */
 
 #include <errno.h>			/* EINVAL ENOMEM E2BIG */
+#include <stdio.h>			/* snprintf() */
+#include <string.h>			/* memcpy() strlen() */
 
 #include "pdu.h"
-#include "helpers.h"			/* dial_digit_code() */
-#include "char_conv.h"			/* utf8_to_hexstr_ucs2() */
+#include "char_conv.h"			/* parse_hexdigit() str_recode() */
 
 /* SMS-SUBMIT format
 	SCA		1..12 octet(s)		Service Center Address information element
@@ -182,6 +183,8 @@
 */
 
 #define NUMBER_TYPE_INTERNATIONAL		0x91
+#define NUMBER_TYPE_TON_MASK			0x70
+#define NUMBER_TYPE_TON_ALPHANUMERIC		0x50
 
 /* Message Type Indicator Parameter */
 #define PDUTYPE_MTI_SHIFT			0
@@ -405,6 +408,83 @@ static int pdu_parse_byte(char ** digits2hex, size_t * length)
 	return res;
 }
 
+/* 3GPP TS 23.038, sections 6.2.1 and 6.2.1.1. Keep sender IDs on one
+ * line: replace LF, CR, page break and the reserved double ESC with spaces. */
+static const char *gsm7_address_char(unsigned code, int escaped)
+{
+	static const char alphabet[128][3] = {
+		"@", "£", "$", "¥", "è", "é", "ù", "ì", "ò", "Ç", " ", "Ø", "ø", " ", "Å", "å",
+		"Δ", "_", "Φ", "Γ", "Λ", "Ω", "Π", "Ψ", "Σ", "Θ", "Ξ", " ", "Æ", "æ", "ß", "É",
+		" ", "!", "\"", "#", "¤", "%", "&", "'", "(", ")", "*", "+", ",", "-", ".", "/",
+		"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ":", ";", "<", "=", ">", "?",
+		"¡", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O",
+		"P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "Ä", "Ö", "Ñ", "Ü", "§",
+		"¿", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o",
+		"p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "ä", "ö", "ñ", "ü", "à"
+	};
+
+	if(escaped)
+	{
+		switch(code)
+		{
+			case 0x14: return "^";
+			case 0x28: return "{";
+			case 0x29: return "}";
+			case 0x2F: return "\\";
+			case 0x3C: return "[";
+			case 0x3D: return "~";
+			case 0x3E: return "]";
+			case 0x40: return "|";
+			case 0x65: return "€";
+			/* Undefined extension codes fall back to the default alphabet. */
+		}
+	}
+	return alphabet[code];
+}
+
+static int pdu_parse_alphanumeric(const char *pdu, unsigned digits, char *name, size_t size)
+{
+	/* TS 23.040, section 9.1.2.5: at most 10 octets, measured in useful
+	 * semi-octets. Seven septets and eight both occupy seven octets. */
+	char unpacked[11 + 1];
+	unsigned count = digits * 4 / 7;
+	unsigned syms = ROUND_UP2(digits);
+	unsigned i;
+
+	if(!count || digits > 20 || (count * 7 + 3) / 4 != digits)
+		return -EINVAL;
+
+	/* The 7-bit unpacker accepts partial hex pairs and includes padding. */
+	for(i = 0; i < syms; ++i)
+		if(parse_hexdigit(pdu[i]) < 0)
+			return -EINVAL;
+	if(str_recode(RECODE_DECODE, STR_ENCODING_7BIT_HEX, pdu, syms,
+			unpacked, sizeof(unpacked)) < (int)count)
+		return -EINVAL;
+
+	for(i = 0; i < count; ++i)
+	{
+		const char *utf8;
+		size_t len;
+		int escaped = unpacked[i] == 0x1B;
+		if(escaped)
+		{
+			++i;
+			if(i == count)
+				return -EINVAL;
+		}
+		utf8 = gsm7_address_char(unpacked[i], escaped);
+		len = strlen(utf8);
+		if(len >= size)
+			return -ENOMEM;
+		memcpy(name, utf8, len);
+		name += len;
+		size -= len;
+	}
+	*name = '\0';
+	return 0;
+}
+
 /*!
  * \brief Store number in PDU 
  * \param buffer -- pointer to place where number will be stored, CALLER MUST be provide length + 2 bytes of buffer
@@ -442,9 +522,6 @@ static int pdu_parse_number(char ** pdu, size_t * pdu_length, unsigned digits, i
 {
 	const char * begin;
 
-	if(num_len < digits + 1)
-		return -ENOMEM;
-
 	begin = *pdu;
 	*toa = pdu_parse_byte(pdu, pdu_length);
 	if(*toa >= 0)
@@ -453,6 +530,17 @@ static int pdu_parse_number(char ** pdu, size_t * pdu_length, unsigned digits, i
 		if(syms <= *pdu_length)
 		{
 			signed char digit;
+			if((*toa & NUMBER_TYPE_TON_MASK) == NUMBER_TYPE_TON_ALPHANUMERIC)
+			{
+				int res = pdu_parse_alphanumeric(*pdu, digits, number, num_len);
+				if(res < 0)
+					return res;
+				*pdu += syms;
+				*pdu_length -= syms;
+				return *pdu - begin;
+			}
+			if(num_len < digits + 1 + (*toa == NUMBER_TYPE_INTERNATIONAL))
+				return -ENOMEM;
 			if(*toa == NUMBER_TYPE_INTERNATIONAL)
 				*number++ = '+';
 			for(; syms > 0; syms -= 2, *pdu += 2, *pdu_length -= 2)
@@ -689,6 +777,7 @@ EXPORT_DEF const char * pdu_parse(char ** pdu, size_t tpdu_length, char * oa, si
 					if(field_len > 0)
 					{
 						int pid = pdu_parse_byte(pdu, &pdu_length);
+						/* OA is already UTF-8. STR_ENCODING_7BIT copies it verbatim. */
 						*oa_enc = STR_ENCODING_7BIT;
 						if(pid >= 0)
 						{
