@@ -480,7 +480,7 @@ e_restart:
 
 static inline int start_monitor (struct pvt * pvt)
 {
-	if (ast_pthread_create_background (&pvt->monitor_thread, NULL, do_monitor_phone, pvt) < 0)
+	if (ast_pthread_create_background (&pvt->monitor_thread, NULL, do_monitor_phone, pvt) != 0)
 	{
 		pvt->monitor_thread = AST_PTHREADT_NULL;
 		return 0;
