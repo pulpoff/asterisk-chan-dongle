@@ -439,6 +439,7 @@ again:
 				}
 				else
 				{
+					iov->iov_base = (char *)iov->iov_base + written;
 					iov->iov_len -= written;
 					goto again;
 				}

@@ -44,6 +44,7 @@
 #include <asterisk/callerid.h>
 #include <asterisk/module.h>		/* AST_MODULE_LOAD_DECLINE ... */
 #include <asterisk/timing.h>		/* ast_timer_open() ast_timer_fd() */
+#include <asterisk/utils.h>		/* ast_fd_set_flags() */
 
 #include <sys/stat.h>			/* S_IRUSR | S_IRGRP | S_IROTH */
 #include <termios.h>			/* struct termios tcgetattr() tcsetattr()  */
@@ -479,7 +480,7 @@ e_restart:
 
 static inline int start_monitor (struct pvt * pvt)
 {
-	if (ast_pthread_create_background (&pvt->monitor_thread, NULL, do_monitor_phone, pvt) < 0)
+	if (ast_pthread_create_background (&pvt->monitor_thread, NULL, do_monitor_phone, pvt) != 0)
 	{
 		pvt->monitor_thread = AST_PTHREADT_NULL;
 		return 0;
@@ -589,7 +590,12 @@ static void pvt_start(struct pvt * pvt)
 			pvt->audio_fd = opentty(PVT_STATE(pvt, audio_tty), &pvt->alock);
 			if (pvt->audio_fd >= 0)
 			{
-				if (start_monitor (pvt))
+				/* Asterisk can call channel_read() without pending audio.
+				 * Blocking I/O under pvt->lock prevents the monitor from
+				 * processing the modem's hangup notification. */
+				if (ast_fd_set_flags(pvt->data_fd, O_NONBLOCK) == 0 &&
+				    ast_fd_set_flags(pvt->audio_fd, O_NONBLOCK) == 0 &&
+				    start_monitor (pvt))
 				{
 					pvt->connected = 1;
 					pvt->current_state = DEV_STATE_STARTED;
@@ -598,8 +604,10 @@ static void pvt_start(struct pvt * pvt)
 					return;
 				}
 				closetty(pvt->audio_fd, &pvt->alock);
+				pvt->audio_fd = -1;
 			}
 			closetty(pvt->data_fd, &pvt->dlock);
+			pvt->data_fd = -1;
 		}
 	}
 }
