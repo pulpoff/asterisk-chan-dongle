@@ -254,6 +254,41 @@ void test_parse_cmgr()
 	fprintf(stderr, "\n");
 }
 
+/* Exercise the text conversion that follows at_parse_cmgr() in at_response.c. */
+static void test_sms_utf16(void)
+{
+	struct {
+		char cmgr[128];
+		const char *text;
+	} cases[] = {
+		{ "+CMGR: 0,,20\r\n0391214300069121436500084210100000000004042F0021", "Я!" },
+		{ "+CMGR: 0,,20\r\n0391214300069121436500084210100000000004D83DDE00", "😀" },
+		/* Part 2 of 5 with two supplementary characters. */
+		{ "+CMGR: 0,,34\r\n0391214340069121436500084210100000000012"
+		  "0500032A0502042FD83DDE00D83DDCDE0021", "Я😀📞!" },
+	};
+	unsigned i;
+
+	for (i = 0; i < ITEMS_OF(cases); ++i) {
+		char *input = cases[i].cmgr, *msg = NULL;
+		char oa[32], decoded[128], encoded[128];
+		str_encoding_t oa_enc, msg_enc;
+		const char *text = cases[i].text;
+
+		if (at_parse_cmgr(&input, strlen(input), oa, sizeof(oa), &oa_enc, &msg, &msg_enc) ||
+		    !msg || msg_enc != STR_ENCODING_UCS2_HEX ||
+		    str_recode(RECODE_DECODE, msg_enc, msg, strlen(msg), decoded, sizeof(decoded)) != (ssize_t)strlen(text) ||
+		    strcmp(decoded, text) ||
+		    str_recode(RECODE_ENCODE, msg_enc, text, strlen(text), encoded, sizeof(encoded)) != (ssize_t)strlen(msg) ||
+		    strcmp(encoded, msg)) {
+			fprintf(stderr, "SMS UTF-16BE case %u failed\n", i);
+			++faults;
+		} else {
+			++ok;
+		}
+	}
+}
+
 #/* */
 void test_parse_cusd()
 {
@@ -398,6 +433,7 @@ int main()
 	test_parse_creg();
 	test_parse_cmti();
 	test_parse_cmgr();
+	test_sms_utf16();
 	test_parse_cusd();
 	test_parse_cpin();
 	test_parse_csq();
@@ -408,5 +444,5 @@ int main()
 	test_parse_ccwa();
 	
 	fprintf(stderr, "done %d tests: %d OK %d FAILS\n", ok + faults, ok, faults);
-	return 0;
+	return faults != 0;
 }
